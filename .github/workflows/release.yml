@@ -1,0 +1,261 @@
+name: DeployGuard Release
+
+on:
+  release:
+    types:
+      - released
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    name: Verify release revision
+    if: ${{ github.event.release.prerelease == false && !github.event.release.draft }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate stable version tag and release commit
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must use stable vMAJOR.MINOR.PATCH format." >&2
+            exit 1
+          fi
+
+          checked_out_sha="$(git rev-parse HEAD)"
+          if [[ "$checked_out_sha" != "$RELEASE_SHA" ]]; then
+            echo "Checked-out commit does not match the release commit." >&2
+            exit 1
+          fi
+
+      - name: Verify Docker tooling
+        run: |
+          docker version
+          docker buildx version
+          docker compose version
+
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Build locked Linux dependencies
+        run: docker buildx build --platform linux/amd64 --target dependencies --progress plain .
+
+      - name: Run Linux test suite for release
+        run: docker buildx build --platform linux/amd64 --target test --no-cache-filter test --progress plain .
+
+  package:
+    name: Package verified runtime image
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Check out exact release commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Build runtime image for validation
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --target runtime \
+            --progress plain \
+            --load \
+            --tag deployguard:release \
+            --label "org.opencontainers.image.source=https://github.com/dyarraed/DeployGuard" \
+            --label "org.opencontainers.image.version=$RELEASE_TAG" \
+            --label "org.opencontainers.image.revision=$RELEASE_SHA" \
+            .
+
+      - name: Smoke-test runtime image with Compose
+        env:
+          COMPOSE_PROJECT_NAME: deployguard-release-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          docker tag deployguard:release deployguard:0.1.0
+
+          docker compose -f docker-compose.yml -p "$COMPOSE_PROJECT_NAME" up \
+            -d --no-build --pull never --wait --wait-timeout 90 api
+
+          curl --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:8000/health
+
+          status="$(curl --silent --show-error --max-time 5 \
+            --output /dev/null --write-out '%{http_code}' \
+            http://127.0.0.1:8000/orders/99)"
+          if [[ "$status" != "404" ]]; then
+            echo "Expected HTTP 404 for a missing order, got $status" >&2
+            exit 1
+          fi
+
+          curl --fail --silent --show-error --max-time 5 \
+            http://127.0.0.1:8000/metrics
+
+      - name: Stop only this job's Compose project
+        if: ${{ always() }}
+        env:
+          COMPOSE_PROJECT_NAME: deployguard-release-${{ github.run_id }}-${{ github.run_attempt }}
+        shell: bash
+        run: |
+          docker compose -f docker-compose.yml -p "$COMPOSE_PROJECT_NAME" logs --no-color api || true
+          docker compose -f docker-compose.yml -p "$COMPOSE_PROJECT_NAME" down --remove-orphans
+
+      - name: Save and checksum the tested image
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          docker image save --output deployguard-runtime.tar deployguard:release
+          sha256sum deployguard-runtime.tar > deployguard-runtime.tar.sha256
+          sha256sum --check --strict deployguard-runtime.tar.sha256
+
+      - name: Transfer checksummed runtime image
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployguard-runtime-${{ github.sha }}-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/deployguard-runtime.tar
+            ${{ runner.temp }}/deployguard-runtime.tar.sha256
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Publish verified image to GHCR
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+
+    steps:
+      - name: Download verified runtime image artifact
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deployguard-runtime-${{ github.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/deployguard-runtime
+          digest-mismatch: error
+
+      - name: Verify image checksum, load, and assign release tags
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must use stable vMAJOR.MINOR.PATCH format." >&2
+            exit 1
+          fi
+
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Release commit must be a full 40-character SHA." >&2
+            exit 1
+          fi
+
+          cd "$RUNNER_TEMP/deployguard-runtime"
+          sha256sum --check --strict deployguard-runtime.tar.sha256
+          docker image load --input deployguard-runtime.tar
+
+          image="ghcr.io/dyarraed/deployguard"
+          docker tag deployguard:release "$image:$RELEASE_TAG"
+          docker tag deployguard:release "$image:sha-$RELEASE_SHA"
+
+      - name: Refuse pre-existing GHCR release tags
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          package_names="$(gh api --paginate \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            "/user/packages?package_type=container&per_page=100" \
+            --jq '.[].name | ascii_downcase')"
+
+          existing_tags=""
+          if grep -Fxq -- deployguard <<< "$package_names"; then
+            existing_tags="$(gh api --paginate \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2026-03-10" \
+              "/user/packages/container/deployguard/versions?per_page=100" \
+              --jq '.[].metadata.container.tags[]?')"
+          fi
+
+          for target_tag in "$RELEASE_TAG" "sha-$RELEASE_SHA"; do
+            if grep -Fxq -- "$target_tag" <<< "$existing_tags"; then
+              echo "Refusing to replace existing GHCR tag: $target_tag" >&2
+              exit 1
+            fi
+          done
+
+      - name: Log in, publish, and verify GHCR digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_SHA: ${{ github.sha }}
+          DOCKER_CONFIG: ${{ runner.temp }}/deployguard-docker-config
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          image="ghcr.io/dyarraed/deployguard"
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+          docker push "$image:$RELEASE_TAG"
+          docker push "$image:sha-$RELEASE_SHA"
+
+          version_digest="$(docker buildx imagetools inspect "$image:$RELEASE_TAG" \
+            | awk '$1 == "Digest:" { print $2; exit }')"
+          commit_digest="$(docker buildx imagetools inspect "$image:sha-$RELEASE_SHA" \
+            | awk '$1 == "Digest:" { print $2; exit }')"
+
+          if [[ ! "$version_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Could not verify the version tag's registry digest." >&2
+            exit 1
+          fi
+
+          if [[ "$version_digest" != "$commit_digest" ]]; then
+            echo "Version and commit tags point to different image digests." >&2
+            exit 1
+          fi
+
+          {
+            echo "### GHCR publication"
+            echo "- Version tag: $image:$RELEASE_TAG"
+            echo "- Commit tag: $image:sha-$RELEASE_SHA"
+            echo "- Verified image digest: $image@$version_digest"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove temporary GHCR login
+        if: ${{ always() }}
+        env:
+          DOCKER_CONFIG: ${{ runner.temp }}/deployguard-docker-config
+        run: docker logout ghcr.io || true
