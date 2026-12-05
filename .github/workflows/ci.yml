@@ -1,0 +1,86 @@
+name: DeployGuard CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify Docker tooling
+        run: |
+          docker version
+          docker buildx version
+          docker compose version
+
+      - name: Validate Compose configuration
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Build locked Linux dependencies
+        run: docker buildx build --platform linux/amd64 --target dependencies --progress plain .
+
+  test:
+    name: Test
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Linux test suite
+        run: docker buildx build --platform linux/amd64 --target test --no-cache-filter test --progress plain .
+
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build runtime image
+        run: docker buildx build --platform linux/amd64 --target runtime --progress plain --load --tag deployguard:ci .
+
+      - name: Start the packaged image and smoke-test the API
+        shell: bash
+        run: |
+          docker tag deployguard:ci deployguard:0.1.0
+          docker compose -f docker-compose.yml -p deployguard-ci up -d --no-build --pull never --wait --wait-timeout 90 api
+
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/health
+          status=$(curl --silent --show-error --max-time 5 --output /dev/null --write-out '%{http_code}' http://127.0.0.1:8000/orders/99)
+          if [[ "$status" != 404 ]]; then
+            echo "Expected HTTP 404 for a missing order, got $status" >&2
+            exit 1
+          fi
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8000/metrics
+
+      - name: Collect logs and stop the smoke-test service
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          docker compose -f docker-compose.yml -p deployguard-ci logs --no-color api || true
+          docker compose -f docker-compose.yml -p deployguard-ci down
