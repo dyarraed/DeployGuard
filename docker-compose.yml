@@ -1,0 +1,33 @@
+name: deployguard
+
+services:
+  api:
+    image: deployguard:0.1.0
+    pull_policy: never
+    platform: linux/amd64
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+
+    environment:
+      DEPLOYGUARD_DB_PATH: /data/deployguard.db
+      DEPLOYGUARD_DB_TIMEOUT_SECONDS: "1.0"
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    volumes:
+      - orders-data:/data
+
+    cap_drop:
+      - ALL
+
+    security_opt:
+      - "no-new-privileges:true"
+
+    restart: "no"
+    stop_grace_period: 15s
+
+volumes:
+  orders-data:
