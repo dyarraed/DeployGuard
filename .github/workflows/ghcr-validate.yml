@@ -1,0 +1,59 @@
+name: Validate GHCR tag guard
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Check GHCR package visibility and tags
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: read
+
+    steps:
+      - name: Check package and release tags
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          packages="$(gh api --paginate --slurp \
+            '/users/dyarraed/packages?package_type=container&per_page=100')"
+
+          package_visible="$(jq -r '
+            if type == "array" and length > 0 and
+               all(.[]; type == "array" and
+                 all(.[]; type == "object" and (.name | type == "string")))
+            then any(.[][]; (.name | ascii_downcase) == "deployguard")
+            else error("Unexpected package listing response")
+            end
+          ' <<< "$packages")"
+
+          if [[ "$package_visible" == false ]]; then
+            echo "Owner-scoped listing succeeded. DeployGuard is not visible to this token."
+            echo "Versions lookup was not tested. Confirm package state as the owner before first publication."
+            exit 0
+          fi
+
+          versions="$(gh api --paginate --slurp \
+            '/users/dyarraed/packages/container/deployguard/versions?per_page=100')"
+
+          tags="$(jq -r '
+            if type == "array" and length > 0 and
+               all(.[]; type == "array" and
+                 all(.[]; (.metadata.container.tags |
+                   type == "array" and all(.[]; type == "string"))))
+            then .[][].metadata.container.tags[]
+            else error("Unexpected package versions response")
+            end
+          ' <<< "$versions")"
+
+          echo "Both owner-scoped API calls succeeded."
+          if [[ -n "$tags" ]]; then
+            printf 'Existing tags:\n%s\n' "$tags"
+          else
+            echo "The visible package returned no tags."
+          fi

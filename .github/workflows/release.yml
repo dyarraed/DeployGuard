@@ -184,35 +184,56 @@ jobs:
           docker tag deployguard:release "$image:sha-$RELEASE_SHA"
 
       - name: Refuse pre-existing GHCR release tags
+        shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_SHA: ${{ github.sha }}
-        shell: bash
+          FIRST_PUBLISH_APPROVAL: ${{ vars.GHCR_FIRST_PUBLISH_APPROVAL }}
         run: |
           set -euo pipefail
 
-          package_names="$(gh api --paginate \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2026-03-10" \
-            "/user/packages?package_type=container&per_page=100" \
-            --jq '.[].name | ascii_downcase')"
+          packages="$(gh api --paginate --slurp \
+            '/users/dyarraed/packages?package_type=container&per_page=100')"
 
-          existing_tags=""
-          if grep -Fxq -- deployguard <<< "$package_names"; then
-            existing_tags="$(gh api --paginate \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2026-03-10" \
-              "/user/packages/container/deployguard/versions?per_page=100" \
-              --jq '.[].metadata.container.tags[]?')"
-          fi
+          package_visible="$(jq -r '
+            if type == "array" and length > 0 and
+               all(.[]; type == "array" and
+                 all(.[]; type == "object" and (.name | type == "string")))
+            then any(.[][]; (.name | ascii_downcase) == "deployguard")
+            else error("Unexpected package listing response")
+            end
+          ' <<< "$packages")"
 
-          for target_tag in "$RELEASE_TAG" "sha-$RELEASE_SHA"; do
-            if grep -Fxq -- "$target_tag" <<< "$existing_tags"; then
-              echo "Refusing to replace existing GHCR tag: $target_tag" >&2
+          if [[ "$package_visible" == false ]]; then
+            if [[ "$FIRST_PUBLISH_APPROVAL" != "$RELEASE_TAG@$RELEASE_SHA" ]]; then
+              echo "DeployGuard is not visible to this token. Owner confirmation is required for first publication." >&2
               exit 1
             fi
-          done
+            echo "First publication approved for this release tag and commit."
+            exit 0
+          fi
+
+          versions="$(gh api --paginate --slurp \
+            '/users/dyarraed/packages/container/deployguard/versions?per_page=100')"
+
+          collision="$(jq -r \
+            --arg version_tag "$RELEASE_TAG" \
+            --arg commit_tag "sha-$RELEASE_SHA" '
+            if type == "array" and length > 0 and
+               all(.[]; type == "array" and
+                 all(.[]; (.metadata.container.tags |
+                   type == "array" and all(.[]; type == "string"))))
+            then any(.[][].metadata.container.tags[];
+                     . == $version_tag or . == $commit_tag)
+            else error("Unexpected package versions response")
+            end
+          ' <<< "$versions")"
+
+          if [[ "$collision" == true ]]; then
+            echo "Refusing publication because the version or commit tag already exists." >&2
+            exit 1
+          fi
 
       - name: Log in, publish, and verify GHCR digests
         env:
