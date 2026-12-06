@@ -37,17 +37,39 @@ jobs:
             exit 1
           fi
 
-          if ! awk '
-            tolower($0) ~ /^www-authenticate:/ {
-              sub(/\r$/, "")
-              sub(/^[^:]+:[[:space:]]*/, "")
-              count++
-              if ($0 == "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\"") {
-                trusted++
-              }
-            }
-            END { exit !(count == 1 && trusted == 1) }
-          ' "$headers"; then
+          if ! python3 - "$headers" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          def trusted(value):
+              match = re.fullmatch(r'Bearer[ \t]+(.+)', value.strip(), re.IGNORECASE)
+              if not match:
+                  return False
+
+              params = {}
+              for part in match[1].split(','):
+                  item = re.fullmatch(
+                      r'[ \t]*(realm|service|scope)[ \t]*=[ \t]*"([^"\\\x00-\x1f\x7f]*)"[ \t]*',
+                      part,
+                      re.IGNORECASE,
+                  )
+                  if not item or item[1].lower() in params:
+                      return False
+                  params[item[1].lower()] = item[2]
+
+              return (params.get('realm') == 'https://ghcr.io/token'
+                      and params.get('service') == 'ghcr.io')
+
+          challenges = []
+          for line in Path(sys.argv[1]).read_text(encoding='latin-1').splitlines():
+              name, separator, value = line.partition(':')
+              if separator and name.lower() == 'www-authenticate':
+                  challenges.append(value)
+
+          sys.exit(0 if len(challenges) == 1 and trusted(challenges[0]) else 1)
+          PY
+          then
             echo 'GHCR returned an unexpected authentication challenge.' >&2
             exit 1
           fi
