@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: deployguard-dashboards
+    orgId: 1
+    folder: DeployGuard
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 30
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

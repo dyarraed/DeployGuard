@@ -1,0 +1,41 @@
+groups:
+  - name: deployguard
+    rules:
+      - alert: DeployGuardScrapeUnavailable
+        expr: up{job="deployguard"} == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Prometheus cannot scrape DeployGuard metrics."
+
+      - alert: DeployGuardHighServerErrorRatio
+        expr: |
+          (
+            sum(rate(deployguard_http_requests_total{job="deployguard",route=~"/orders(/.*)?",status_code=~"5.."}[2m]))
+            /
+            sum(rate(deployguard_http_requests_total{job="deployguard",route=~"/orders(/.*)?"}[2m]))
+          ) > 0.10
+          and
+          sum(increase(deployguard_http_requests_total{job="deployguard",route=~"/orders(/.*)?"}[2m])) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 10% of order API responses are server errors."
+
+      - alert: DeployGuardHighP95Latency
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (
+              rate(deployguard_http_request_duration_seconds_bucket{job="deployguard",route=~"/orders(/.*)?"}[2m])
+            )
+          ) > 0.25
+          and
+          sum(increase(deployguard_http_request_duration_seconds_count{job="deployguard",route=~"/orders(/.*)?"}[2m])) >= 10
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Estimated p95 order API response time exceeds 250 ms."

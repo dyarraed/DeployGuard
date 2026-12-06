@@ -1,0 +1,74 @@
+name: deployguard-observability
+
+services:
+  api:
+    image: ghcr.io/dyarraed/deployguard:v0.1.1@sha256:36f2ffa64a1e8aa78196e5bbaeca70f99f4d896a049582eff5c7b2cb57b70f55
+    platform: linux/amd64
+    pull_policy: never
+
+    environment:
+      DEPLOYGUARD_DB_PATH: /data/deployguard.db
+      DEPLOYGUARD_DB_TIMEOUT_SECONDS: "1.0"
+
+    ports:
+      - "127.0.0.1:8002:8000"
+
+    volumes:
+      - orders-data:/data
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    stop_grace_period: 15s
+
+  prometheus:
+    image: docker.io/prom/prometheus:v3.13.5@sha256:dc30314819e04a1a3d18d0b37eaa9c8e4e18f33f026e3e2d81bf127c7cddcd55
+    platform: linux/amd64
+    pull_policy: never
+
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=7d"
+
+    ports:
+      - "127.0.0.1:9090:9090"
+
+    volumes:
+      - ./monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/prometheus/alert_rules.yml:/etc/prometheus/alert_rules.yml:ro
+      - prometheus-data:/prometheus
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+
+  grafana:
+    image: docker.io/grafana/grafana:12.4.16@sha256:8876e99a8ead6e6bb1b8387ef323a2e9ce4aca4b164a079afb8b93f3c605ca5d
+    platform: linux/amd64
+    pull_policy: never
+
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: "${DEPLOYGUARD_GRAFANA_ADMIN_PASSWORD:?Set DEPLOYGUARD_GRAFANA_ADMIN_PASSWORD}"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+
+    ports:
+      - "127.0.0.1:3000:3000"
+
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/etc/grafana/dashboards:ro
+      - grafana-data:/var/lib/grafana
+
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+
+volumes:
+  orders-data:
+  prometheus-data:
+  grafana-data:
