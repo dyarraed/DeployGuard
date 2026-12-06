@@ -186,54 +186,153 @@ jobs:
       - name: Refuse pre-existing GHCR release tags
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           RELEASE_SHA: ${{ github.sha }}
           FIRST_PUBLISH_APPROVAL: ${{ vars.GHCR_FIRST_PUBLISH_APPROVAL }}
         run: |
           set -euo pipefail
 
-          packages="$(gh api --paginate --slurp \
-            '/users/dyarraed/packages?package_type=container&per_page=100')"
-
-          package_visible="$(jq -r '
-            if type == "array" and length > 0 and
-               all(.[]; type == "array" and
-                 all(.[]; type == "object" and (.name | type == "string")))
-            then any(.[][]; (.name | ascii_downcase) == "deployguard")
-            else error("Unexpected package listing response")
-            end
-          ' <<< "$packages")"
-
-          if [[ "$package_visible" == false ]]; then
-            if [[ "$FIRST_PUBLISH_APPROVAL" != "$RELEASE_TAG@$RELEASE_SHA" ]]; then
-              echo "DeployGuard is not visible to this token. Owner confirmation is required for first publication." >&2
-              exit 1
-            fi
-            echo "First publication approved for this release tag and commit."
-            exit 0
-          fi
-
-          versions="$(gh api --paginate --slurp \
-            '/users/dyarraed/packages/container/deployguard/versions?per_page=100')"
-
-          collision="$(jq -r \
-            --arg version_tag "$RELEASE_TAG" \
-            --arg commit_tag "sha-$RELEASE_SHA" '
-            if type == "array" and length > 0 and
-               all(.[]; type == "array" and
-                 all(.[]; (.metadata.container.tags |
-                   type == "array" and all(.[]; type == "string"))))
-            then any(.[][].metadata.container.tags[];
-                     . == $version_tag or . == $commit_tag)
-            else error("Unexpected package versions response")
-            end
-          ' <<< "$versions")"
-
-          if [[ "$collision" == true ]]; then
-            echo "Refusing publication because the version or commit tag already exists." >&2
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Release tag must use stable vMAJOR.MINOR.PATCH format." >&2
             exit 1
           fi
+
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Release commit must be a full 40-character SHA." >&2
+            exit 1
+          fi
+
+          challenge_headers="$(mktemp)"
+          trap 'rm -f -- "$challenge_headers"' EXIT
+
+          if ! challenge_status="$(curl --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --dump-header "$challenge_headers" --output /dev/null \
+            --write-out '%{http_code}' 'https://ghcr.io/v2/')"; then
+            echo "GHCR challenge request failed at the network or TLS layer." >&2
+            exit 1
+          fi
+
+          if [[ "$challenge_status" != 401 ]]; then
+            echo "Unexpected HTTP status from the GHCR challenge." >&2
+            exit 1
+          fi
+
+          if ! python3 - "$challenge_headers" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          def trusted(value):
+              match = re.fullmatch(r'Bearer[ \t]+(.+)', value.strip(), re.IGNORECASE)
+              if not match:
+                  return False
+
+              params = {}
+              for part in match[1].split(','):
+                  item = re.fullmatch(
+                      r'[ \t]*(realm|service|scope)[ \t]*=[ \t]*"([^"\\\x00-\x1f\x7f]*)"[ \t]*',
+                      part,
+                      re.IGNORECASE,
+                  )
+                  if not item or item[1].lower() in params:
+                      return False
+                  params[item[1].lower()] = item[2]
+
+              return (params.get('realm') == 'https://ghcr.io/token'
+                      and params.get('service') == 'ghcr.io')
+
+          challenges = []
+          for line in Path(sys.argv[1]).read_text(encoding='latin-1').splitlines():
+              name, separator, value = line.partition(':')
+              if separator and name.lower() == 'www-authenticate':
+                  challenges.append(value)
+
+          sys.exit(0 if len(challenges) == 1 and trusted(challenges[0]) else 1)
+          PY
+          then
+            echo "GHCR returned an unexpected authentication challenge." >&2
+            exit 1
+          fi
+
+          token_response="$(curl --fail --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --user "$GHCR_USERNAME:$GHCR_TOKEN" \
+            --get 'https://ghcr.io/token' \
+            --data-urlencode 'service=ghcr.io' \
+            --data-urlencode 'scope=repository:dyarraed/deployguard:pull')"
+
+          registry_token="$(jq -er '
+            (.token // .access_token) |
+            select(type == "string" and length > 0)
+          ' <<< "$token_response")"
+          echo "::add-mask::$registry_token"
+
+          probe_manifest() {
+            local tag="$1"
+            local headers
+            local body
+            local status
+            local error_code
+
+            headers="$(mktemp)"
+            body="$(mktemp)"
+
+            if ! status="$(curl --silent --show-error \
+              --connect-timeout 5 --max-time 15 \
+              --header "Authorization: Bearer $registry_token" \
+              --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              --dump-header "$headers" --output "$body" \
+              --write-out '%{http_code}' \
+              "https://ghcr.io/v2/dyarraed/deployguard/manifests/$tag")"; then
+              rm -f -- "$headers" "$body"
+              echo "Registry request failed at the network or TLS layer." >&2
+              return 1
+            fi
+
+            if [[ "$status" == 200 ]]; then
+              rm -f -- "$headers" "$body"
+              echo "Refusing publication because a target tag already has a manifest." >&2
+              return 1
+            fi
+
+            if [[ "$status" != 404 ]]; then
+              rm -f -- "$headers" "$body"
+              case "$status" in
+                401) echo "Registry authentication failed." >&2 ;;
+                403) echo "Registry denied pull access." >&2 ;;
+                429) echo "Registry rate limit reached." >&2 ;;
+                5??) echo "Registry server error HTTP $status." >&2 ;;
+                *)   echo "Unexpected registry HTTP status $status." >&2 ;;
+              esac
+              return 1
+            fi
+
+            error_code="$(jq -er '.errors[0].code | select(type == "string")' "$body")" || {
+              rm -f -- "$headers" "$body"
+              echo "Registry returned an unrecognized 404 response." >&2
+              return 1
+            }
+
+            rm -f -- "$headers" "$body"
+
+            if [[ "$error_code" == "MANIFEST_UNKNOWN" ]]; then
+              if [[ "$FIRST_PUBLISH_APPROVAL" == "$RELEASE_TAG@$RELEASE_SHA" ]]; then
+                echo "Owner approval matches this release and commit."
+                return 0
+              fi
+              echo "MANIFEST_UNKNOWN requires owner confirmation for this exact release and commit." >&2
+              return 1
+            fi
+
+            echo "Registry returned HTTP 404 with code $error_code. Absence is not confirmed." >&2
+            return 1
+          }
+
+          probe_manifest "$RELEASE_TAG"
+          probe_manifest "sha-$RELEASE_SHA"
 
       - name: Log in, publish, and verify GHCR digests
         env:
