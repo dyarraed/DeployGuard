@@ -1,0 +1,17 @@
+name: deployguard-frontend
+
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    platform: linux/amd64
+    ports:
+      - "127.0.0.1:8080:8080"
+    networks:
+      - observability
+
+networks:
+  observability:
+    external: true
+    name: deployguard-observability_default

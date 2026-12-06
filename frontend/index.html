@@ -1,0 +1,200 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="DeployGuard order management and service monitoring dashboard.">
+  <title>DeployGuard | Order Management</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to content</a>
+
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Sidebar">
+      <a class="brand" href="#overview">
+        <span class="brand-mark" aria-hidden="true">DG</span>
+        <span>DeployGuard</span>
+      </a>
+
+      <nav class="workspace-nav" aria-label="Workspace">
+        <a href="#overview">Overview</a>
+        <a href="#orders">Orders</a>
+        <a href="#create-order">Create order</a>
+      </nav>
+
+      <nav class="tool-nav" aria-label="Documentation and monitoring">
+        <p class="nav-heading">Tools</p>
+        <a href="/docs">Swagger API docs</a>
+        <a href="http://127.0.0.1:9090/targets">Prometheus targets</a>
+        <a href="http://127.0.0.1:3000/d/deployguard-overview">Grafana dashboard</a>
+      </nav>
+
+      <footer class="sidebar-footer">DIYAR GBURI — ESOF401</footer>
+    </aside>
+
+    <main id="main-content" class="workspace" tabindex="-1">
+      <header class="page-header">
+        <div>
+          <h1>Order Management</h1>
+          <p>Review orders, track their status, and check API availability.</p>
+        </div>
+        <div class="page-actions">
+          <div class="health" id="api-health" data-state="unknown">
+            <span class="health-dot" aria-hidden="true"></span>
+            <span id="api-health-status" role="status">API health not checked</span>
+            <time id="api-health-checked-at" hidden></time>
+          </div>
+          <a class="button button-primary" href="#create-order">Create order</a>
+        </div>
+      </header>
+
+      <div id="app-status" class="notice" role="status"></div>
+      <div id="app-error" class="notice notice-error" role="alert"></div>
+
+      <section id="overview" class="overview" aria-labelledby="overview-title">
+        <div class="section-heading">
+          <h2 id="overview-title">Overview</h2>
+          <p id="overview-scope">Statistics appear after orders are loaded.</p>
+        </div>
+        <dl class="stat-grid" aria-describedby="overview-scope">
+          <div class="stat-card">
+            <dt>Total orders</dt>
+            <dd id="stat-total">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Completed order value</dt>
+            <dd id="stat-value">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Pending</dt>
+            <dd id="stat-pending">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Confirmed</dt>
+            <dd id="stat-confirmed">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Completed</dt>
+            <dd id="stat-completed">—</dd>
+          </div>
+          <div class="stat-card">
+            <dt>Cancelled</dt>
+            <dd id="stat-cancelled">—</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section id="orders" class="panel" aria-labelledby="orders-title">
+        <div class="section-heading">
+          <h2 id="orders-title">Orders</h2>
+          <p>Search by order ID or product code.</p>
+        </div>
+
+        <div class="order-toolbar">
+          <div class="field">
+            <label for="order-search">Search orders</label>
+            <input id="order-search" type="search" autocomplete="off"
+              placeholder="Order ID or product code" disabled>
+          </div>
+          <div class="field">
+            <label for="status-filter">Status</label>
+            <select id="status-filter" disabled>
+              <option value="">All statuses</option>
+              <option value="pending">Pending</option>
+              <option value="confirmed">Confirmed</option>
+              <option value="completed">Completed</option>
+              <option value="cancelled">Cancelled</option>
+            </select>
+          </div>
+          <button id="refresh-orders" class="button button-secondary" type="button" disabled>
+            Refresh orders
+          </button>
+        </div>
+
+        <div id="orders-results" aria-busy="false">
+          <p id="orders-state" class="state-message" role="status">Orders have not been loaded yet.</p>
+          <div id="orders-table-wrap" class="table-scroll" hidden>
+            <table class="order-table">
+              <caption class="sr-only">Orders matching the current search and status filter</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Order ID</th>
+                  <th scope="col">Product code</th>
+                  <th scope="col">Quantity</th>
+                  <th scope="col">Total</th>
+                  <th scope="col">Status</th>
+                  <th scope="col">Updated</th>
+                  <th scope="col">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="orders-table-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <nav id="orders-pagination" class="pagination" aria-label="Order pages" hidden>
+          <button id="previous-page" class="button button-secondary" type="button">Previous</button>
+          <span id="page-summary" role="status"></span>
+          <button id="next-page" class="button button-secondary" type="button">Next</button>
+        </nav>
+      </section>
+
+      <div class="order-panels">
+        <section id="create-order" class="panel" aria-labelledby="create-order-title">
+          <div class="section-heading">
+            <h2 id="create-order-title">Create order</h2>
+            <p>New orders enter the workflow as pending.</p>
+          </div>
+
+          <form id="create-order-form" method="post" autocomplete="off">
+            <fieldset id="create-order-fields" disabled>
+              <legend class="sr-only">Order information</legend>
+
+              <div class="field">
+                <label for="product-code">Product code</label>
+                <input id="product-code" name="product_code" type="text"
+                  required maxlength="40" pattern="[A-Z0-9_\-]+"
+                  aria-describedby="product-code-help" spellcheck="false"
+                  autocapitalize="characters">
+                <small id="product-code-help">Use up to 40 uppercase letters, digits, underscores, or hyphens.</small>
+              </div>
+
+              <div class="field">
+                <label for="quantity">Quantity</label>
+                <input id="quantity" name="quantity" type="number"
+                  required min="1" max="100" step="1" inputmode="numeric">
+              </div>
+
+              <div class="field">
+                <label for="unit-price">Unit price (USD)</label>
+                <input id="unit-price" name="unit_price" type="text"
+                  required inputmode="decimal" pattern="[0-9]+(\.[0-9]{1,2})?"
+                  aria-describedby="unit-price-help">
+                <small id="unit-price-help">Enter $0.01 to $10,000.00, with up to two decimal places.</small>
+              </div>
+
+              <p class="form-total">Estimated total <output id="order-total" for="quantity unit-price">—</output></p>
+              <button class="button button-primary" type="submit">Submit order</button>
+            </fieldset>
+          </form>
+        </section>
+
+        <section id="order-details" class="panel" aria-labelledby="order-details-title">
+          <div class="section-heading">
+            <h2 id="order-details-title">Order details</h2>
+          </div>
+          <p id="order-detail-state" class="state-message" role="status">Select an order to view its details.</p>
+          <dl id="order-detail-fields" class="detail-grid" hidden></dl>
+          <div id="order-status-actions" class="status-actions"
+            role="group" aria-label="Change order status" hidden></div>
+        </section>
+      </div>
+
+      <noscript><p class="notice notice-error">Enable JavaScript to load and manage orders.</p></noscript>
+    </main>
+    </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
