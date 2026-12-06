@@ -13,47 +13,117 @@ jobs:
       packages: read
 
     steps:
-      - name: Check package and release tags
+      - name: Validate GHCR challenge and manifest lookups
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GHCR_USERNAME: ${{ github.actor }}
+          GHCR_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
 
-          packages="$(gh api --paginate --slurp \
-            '/users/dyarraed/packages?package_type=container&per_page=100')"
+          headers="$(mktemp)"
+          trap 'rm -f -- "$headers"' EXIT
 
-          package_visible="$(jq -r '
-            if type == "array" and length > 0 and
-               all(.[]; type == "array" and
-                 all(.[]; type == "object" and (.name | type == "string")))
-            then any(.[][]; (.name | ascii_downcase) == "deployguard")
-            else error("Unexpected package listing response")
-            end
-          ' <<< "$packages")"
-
-          if [[ "$package_visible" == false ]]; then
-            echo "Owner-scoped listing succeeded. DeployGuard is not visible to this token."
-            echo "Versions lookup was not tested. Confirm package state as the owner before first publication."
-            exit 0
+          if ! status="$(curl --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --dump-header "$headers" --output /dev/null \
+            --write-out '%{http_code}' 'https://ghcr.io/v2/')"; then
+            echo 'GHCR challenge request failed at the network or TLS layer.' >&2
+            exit 1
           fi
 
-          versions="$(gh api --paginate --slurp \
-            '/users/dyarraed/packages/container/deployguard/versions?per_page=100')"
-
-          tags="$(jq -r '
-            if type == "array" and length > 0 and
-               all(.[]; type == "array" and
-                 all(.[]; (.metadata.container.tags |
-                   type == "array" and all(.[]; type == "string"))))
-            then .[][].metadata.container.tags[]
-            else error("Unexpected package versions response")
-            end
-          ' <<< "$versions")"
-
-          echo "Both owner-scoped API calls succeeded."
-          if [[ -n "$tags" ]]; then
-            printf 'Existing tags:\n%s\n' "$tags"
-          else
-            echo "The visible package returned no tags."
+          if [[ "$status" != 401 ]]; then
+            printf 'Expected HTTP 401 from the GHCR challenge, got %s.\n' "$status" >&2
+            exit 1
           fi
+
+          if ! awk '
+            tolower($0) ~ /^www-authenticate:/ {
+              sub(/\r$/, "")
+              sub(/^[^:]+:[[:space:]]*/, "")
+              count++
+              if ($0 == "Bearer realm=\"https://ghcr.io/token\",service=\"ghcr.io\"") {
+                trusted++
+              }
+            }
+            END { exit !(count == 1 && trusted == 1) }
+          ' "$headers"; then
+            echo 'GHCR returned an unexpected authentication challenge.' >&2
+            exit 1
+          fi
+
+          echo 'GHCR returned the expected Bearer challenge.'
+
+          token_response="$(curl --fail --silent --show-error \
+            --connect-timeout 5 --max-time 15 \
+            --user "$GHCR_USERNAME:$GHCR_TOKEN" \
+            --get 'https://ghcr.io/token' \
+            --data-urlencode 'service=ghcr.io' \
+            --data-urlencode 'scope=repository:dyarraed/deployguard:pull')"
+
+          registry_token="$(jq -er '
+            (.token // .access_token) |
+            select(type == "string" and length > 0)
+          ' <<< "$token_response")"
+
+          echo "::add-mask::$registry_token"
+          echo 'GHCR returned a non-empty pull token.'
+
+          probe_manifest() {
+            local tag="$1"
+            local headers
+            local body
+            local status
+            local error_code
+
+            headers="$(mktemp)"
+            body="$(mktemp)"
+
+            if ! status="$(curl --silent --show-error \
+              --connect-timeout 5 --max-time 15 \
+              --header "Authorization: Bearer $registry_token" \
+              --header 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' \
+              --dump-header "$headers" --output "$body" \
+              --write-out '%{http_code}' \
+              "https://ghcr.io/v2/dyarraed/deployguard/manifests/$tag")"; then
+              rm -f -- "$headers" "$body"
+              echo "Registry request failed for tag $tag due to network or TLS error." >&2
+              return 1
+            fi
+
+            if [[ "$status" == 200 ]]; then
+              rm -f -- "$headers" "$body"
+              echo "Tag already has a manifest: $tag" >&2
+              return 1
+            fi
+
+            if [[ "$status" == 404 ]]; then
+              error_code="$(jq -er '.errors[0].code | select(type == "string")' "$body")" || {
+                rm -f -- "$headers" "$body"
+                echo "Registry returned an unrecognized 404 response for $tag." >&2
+                return 1
+              }
+
+              rm -f -- "$headers" "$body"
+              if [[ "$error_code" == "MANIFEST_UNKNOWN" ]]; then
+                echo "Registry reported MANIFEST_UNKNOWN for tag $tag; package visibility requires separate confirmation."
+                return 0
+              fi
+
+              echo "Registry returned HTTP 404 with code $error_code for $tag. Absence is not confirmed." >&2
+              return 1
+            fi
+
+            rm -f -- "$headers" "$body"
+            case "$status" in
+              401) echo "Registry authentication failed for tag $tag." >&2 ;;
+              403) echo "Registry denied pull access for tag $tag." >&2 ;;
+              429) echo "Registry rate limit reached for tag $tag." >&2 ;;
+              5??) echo "Registry server error HTTP $status for tag $tag." >&2 ;;
+              *)   echo "Unexpected registry HTTP status $status for tag $tag." >&2 ;;
+            esac
+            return 1
+          }
+
+          probe_manifest v0.1.1
+          probe_manifest "sha-${GITHUB_SHA}"
